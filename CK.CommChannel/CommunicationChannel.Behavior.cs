@@ -68,6 +68,19 @@ public sealed partial class CommunicationChannel
             //    we'll simply lose the log. That is by design.
             if( _c._disposed != 0 || !_c.AutoReconnect )
             {
+                // The connection is lost and nothing will reopen it. For the culprit this ends like an end of stream
+                // (see OnInnerCompleted), whatever the signal of the OS was (a reset, an abort): it is completed, the
+                // exception is its cause, and Retry returns the completed result.
+                // The other pipe is completed too. Only closed, its next operation would wait for a reconnection that
+                // cannot come, where the same exception was thrown at once before.
+                // The culprit is completed first: Complete records the cause only when it closes.
+                if( _c._disposed == 0 && exception is System.IO.IOException or System.Net.Sockets.SocketException )
+                {
+                    _pipe.Complete( exception );
+                    (_pipe == _c._reader ? (IStablePipe)_c._writer : _c._reader).Complete( exception );
+                    _ = _c.OnInnerCompletedAsync( _pipe, false, exception );
+                    return OnErrorAction.Retry;
+                }
                 _c._monitor.ParallelLogger.Error( $"Error on {_c.Name} {(_pipe == _c.Reader ? "reader" : "writer")}. Exception is thrown since AutoReconnect is false.", exception );
                 return OnErrorAction.Throw;
             }
@@ -116,6 +129,9 @@ public sealed partial class CommunicationChannel
             // NEVER throws.
             // Since we cannot wait for the outcome, we decide here and now the AutoConnect status.
             bool autoReconnect = _c.AutoReconnect;
+            // Without reconnection the other pipe is completed too, like for a lost connection (see OnError):
+            // only closed, its next operation would wait for a reconnection that cannot come.
+            if( !autoReconnect ) (_pipe == _c._reader ? (IStablePipe)_c._writer : _c._reader).Complete();
             _ = _c.OnInnerCompletedAsync( _pipe, autoReconnect );
             return autoReconnect ? OnInnerCompletedAction.Retry : OnInnerCompletedAction.Complete;
         }
