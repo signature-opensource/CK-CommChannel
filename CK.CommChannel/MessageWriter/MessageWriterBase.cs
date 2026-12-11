@@ -1,6 +1,7 @@
 using CK.Core;
 using System;
 using System.Buffers;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Runtime.ExceptionServices;
@@ -114,7 +115,14 @@ public abstract class MessageWriterBase<T>
     /// By default, concurrent use of this writer throws an <see cref="InvalidOperationException"/>.
     /// <para>
     /// When multiple writers compete, the timeout is applied while waiting: the timeout or cancellation
-    /// token is always honored.
+    /// token is always honored. Each call has its own deadline, that covers the wait for the lock and the
+    /// write: the timeout or the cancellation of a call never affects another call.
+    /// </para>
+    /// <para>
+    /// A call that cannot take the lock before its timeout throws a <see cref="TimeoutMessageException"/>
+    /// without calling <see cref="IStablePipeBehavior.OnError(Exception)"/>: it has written nothing, so this
+    /// is not a communication failure. A call whose token is canceled while it waits throws an
+    /// <see cref="OperationCanceledException"/>.
     /// </para>
     /// </summary>
     public bool MultipleWriters
@@ -147,6 +155,7 @@ public abstract class MessageWriterBase<T>
     /// <param name="timeout">
     /// By default, <see cref="DefaultMessageSendTimeout"/> is used.
     /// Use a negative value to disable any timeout or a positive value in milliseconds for an explicit timeout.
+    /// With <see cref="MultipleWriters"/>, the timeout includes the time spent waiting for the other writers.
     /// </param>
     /// <returns>False if <see cref="IsCompleted"/> is true, true otherwise. See remarks.</returns>
     public async ValueTask<bool> WriteAsync( T message, CancellationToken cancellationToken, int timeout = 0 )
@@ -159,15 +168,44 @@ public abstract class MessageWriterBase<T>
             Throw.InvalidOperationException( "A WriteAsync is already executing." );
         }
 
-        // The lock is taken at most once (under firstTry below) and released once, in the outer
+        // The lock is taken at most once (before the retry label below) and released once, in the outer
         // finally. Releasing it in the inner finally instead would release it again on every retry:
-        // the goto out of the try runs that finally, but the retry skips the WaitAsync that would
+        // the goto out of the try runs that finally, but the retry does not wait for the lock again to
         // balance it. On a SemaphoreSlim(1,1) the second Release throws SemaphoreFullException, and a
         // retrying writer must in any case keep the lock: its message is already in the PipeWriter's
         // buffer, so letting another writer in would interleave the two.
         bool lockTaken = false;
         try
         {
+            if( timeout == 0 ) timeout = _sendTimeout;
+            // The timeout of the first attempt: with MultipleWriters, what remains of the call's timeout
+            // once the lock is taken. A retry after a timeout starts a new full timeout.
+            int attemptTimeout = timeout;
+            if( alock != null )
+            {
+                // The lock is waited for with this call's own timeout and token only. The _ctsTimeout field
+                // is shared by all the calls: it must not be armed before the lock is held, or a waiting call
+                // would re-arm (or reset) the timeout of the running one, and its token would cancel it.
+                long waitStart = Stopwatch.GetTimestamp();
+                if( !await alock.WaitAsync( timeout > 0 ? timeout : Timeout.Infinite, cancellationToken ).ConfigureAwait( false ) )
+                {
+                    // Nothing has been written: this is not a communication failure, the behavior is not called.
+                    throw new TimeoutMessageException( $"{GetType().FullName} timeout ({timeout} ms) while waiting for a concurrent write." );
+                }
+                lockTaken = true;
+                if( timeout > 0 )
+                {
+                    attemptTimeout = timeout - (int)Stopwatch.GetElapsedTime( waitStart ).TotalMilliseconds;
+                    if( attemptTimeout <= 0 )
+                    {
+                        // The lock came too late: the deadline has passed, nothing is written.
+                        throw new TimeoutMessageException( $"{GetType().FullName} timeout ({timeout} ms) while waiting for a concurrent write." );
+                    }
+                }
+            }
+            // From here, this call is the only one that uses _ctsTimeout: either there is no lock (concurrent
+            // calls throw an InvalidOperationException) or the lock is held.
+
             TimeoutMessageException? timeoutEx = null;
             ExceptionDispatchInfo? toThrow = null;
 
@@ -175,19 +213,21 @@ public abstract class MessageWriterBase<T>
             retry:
             Throw.DebugAssert( "They are here to be thrown.", timeoutEx == null && toThrow == null );
 
-            if( timeout == 0 ) timeout = _sendTimeout;
             CancellationToken t = cancellationToken;
             CancellationTokenRegistration reg = default;
             if( timeout > 0 )
             {
-                if( _ctsTimeout == null ) _ctsTimeout = new CancellationTokenSource( timeout );
-                else _ctsTimeout.CancelAfter( timeout );
+                var cts = _ctsTimeout ??= new CancellationTokenSource();
+                cts.CancelAfter( attemptTimeout );
+                attemptTimeout = timeout;
                 if( cancellationToken.CanBeCanceled )
                 {
-                    reg = cancellationToken.UnsafeRegister( _ => _ctsTimeout.Cancel(), null );
+                    // The callback cancels the source that this call armed, not whatever the field holds
+                    // when it runs. Being static, it also allocates no closure.
+                    reg = cancellationToken.UnsafeRegister( static s => ((CancellationTokenSource)s!).Cancel(), cts );
                 }
 
-                t = _ctsTimeout.Token;
+                t = cts.Token;
             }
 
             retryWithCurrentTimeout:
@@ -195,11 +235,6 @@ public abstract class MessageWriterBase<T>
             {
                 if( firstTry )
                 {
-                    if( alock != null )
-                    {
-                        await alock.WaitAsync( t ).ConfigureAwait( false );
-                        lockTaken = true;
-                    }
                     if( CommChannelMessageLogGates.MessageWriterLogGate.IsOpen ) WriteMessageToStaticLogger( message );
                     // If writing the message throws, this is not a communication error.
                     WriteMessage( message, _writer );
