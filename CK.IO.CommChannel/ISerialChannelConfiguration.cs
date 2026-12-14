@@ -6,7 +6,7 @@ namespace CK.IO.CommChannel;
 /// <summary>
 /// Defines the configuration settings for a serial-based communication channel.
 /// </summary>
-public interface ISerialChannelConfiguration : IPoco
+public partial interface ISerialChannelConfiguration : IPoco
 {
     /// <summary>
     /// Gets or sets the port for communications, including but not limited to all available COM ports.

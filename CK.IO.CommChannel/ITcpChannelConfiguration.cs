@@ -10,7 +10,7 @@ namespace CK.IO.CommChannel;
 /// socket options. This is an IO contract (no runtime dependency) that mirrors the
 /// runtime TcpChannelConfiguration.
 /// </summary>
-public interface ITcpChannelConfiguration : IPoco
+public partial interface ITcpChannelConfiguration : IPoco
 {
     /// <summary>
     /// Gets or sets the IP address (must be valid) or a host name.
