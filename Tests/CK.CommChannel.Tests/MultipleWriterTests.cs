@@ -4,6 +4,7 @@ using NUnit.Framework;
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Text;
@@ -192,5 +193,151 @@ public class MultipleWriterTests
         var lineReader = new StringLineMessageReader( pipe.Reader, Encoding.ASCII );
         (await lineReader.ReadNextAsync( cancel )).ShouldBe( "first" );
         (await lineReader.ReadNextAsync( cancel )).ShouldBe( "second" );
+    }
+
+    // Timeouts are asserted with lower bounds only (see MemoryChannelTests): timers may fire slightly
+    // early, hence this tolerance.
+    const int TimerTolerance = 30;
+
+    /// <summary>
+    /// A writer that waits for the lock is bound by its own timeout: it fails with a
+    /// <see cref="TimeoutMessageException"/> when its timeout expires. The running writer, whose own
+    /// timeout is far away, is not affected and completes once its flush is unblocked.
+    /// </summary>
+    [Test]
+    [CancelAfter( 30_000 )]
+    public async Task a_waiting_writer_times_out_on_its_own_timeout_Async( CancellationToken cancel )
+    {
+        var pipe = new Pipe( new PipeOptions( useSynchronizationContext: false ) );
+        var gate = new GatedPipeWriter( pipe.Writer );
+        var writer = new StringLineMessageWriter( gate, Encoding.ASCII ) { MultipleWriters = true };
+
+        // The running writer has a timeout too, but far away: it must not be replaced by the short
+        // timeout of the waiting writer.
+        var first = writer.WriteAsync( "first", cancel, timeout: 20_000 ).AsTask();
+        await gate.FlushEntered.WaitAsync( cancel );
+
+        var sw = Stopwatch.StartNew();
+        await Util.Awaitable( () => writer.WriteAsync( "second", cancel, timeout: 200 ).AsTask() )
+                  .ShouldThrowAsync<TimeoutMessageException>();
+        sw.ElapsedMilliseconds.ShouldBeGreaterThanOrEqualTo( 200 - TimerTolerance );
+
+        first.IsCompleted.ShouldBeFalse( "The running writer is still parked in its flush." );
+        gate.Release();
+        (await first).ShouldBeTrue();
+
+        // The lock is still balanced, and the writer that timed out wrote nothing.
+        (await writer.WriteAsync( "third", cancel )).ShouldBeTrue();
+        var lineReader = new StringLineMessageReader( pipe.Reader, Encoding.ASCII );
+        (await lineReader.ReadNextAsync( cancel )).ShouldBe( "first" );
+        (await lineReader.ReadNextAsync( cancel )).ShouldBe( "third" );
+    }
+
+    /// <summary>
+    /// A writer that waits for the lock keeps its timeout when the running writer ends: if its own
+    /// flush then blocks, it still fails with a <see cref="TimeoutMessageException"/>.
+    /// </summary>
+    [Test]
+    [CancelAfter( 30_000 )]
+    public async Task a_waiting_writer_keeps_its_timeout_after_the_running_writer_ends_Async( CancellationToken cancel )
+    {
+        // The pipe accepts "first\r\n" (7 bytes) but pauses its writer once "second\r\n" is added. Since
+        // nothing reads the pipe, the flush of "second" blocks like a flush to a peer that stopped reading.
+        var pipe = new Pipe( new PipeOptions( pauseWriterThreshold: 8, resumeWriterThreshold: 8, useSynchronizationContext: false ) );
+        var gate = new GatedPipeWriter( pipe.Writer );
+        var writer = new StringLineMessageWriter( gate, Encoding.ASCII ) { MultipleWriters = true, DefaultMessageSendTimeout = 1000 };
+
+        // The running writer has no timeout: the only timeout here is the one of the waiting writer.
+        var first = writer.WriteAsync( "first", cancel, timeout: -1 ).AsTask();
+        await gate.FlushEntered.WaitAsync( cancel );
+
+        var sw = Stopwatch.StartNew();
+        var second = writer.WriteAsync( "second", cancel ).AsTask();
+        second.IsCompleted.ShouldBeFalse( "The second write waits for the first one." );
+
+        // The running writer ends, normally well before the 1000 ms of the waiting writer...
+        gate.Release();
+        (await first).ShouldBeTrue();
+
+        // ...which then takes the lock, writes and blocks in its flush: its timeout must still apply.
+        await Util.Awaitable( () => second ).ShouldThrowAsync<TimeoutMessageException>();
+        sw.ElapsedMilliseconds.ShouldBeGreaterThanOrEqualTo( 1000 - TimerTolerance );
+    }
+
+    /// <summary>
+    /// Cancelling the token of a writer that waits for the lock cancels this writer only, never the
+    /// running one.
+    /// </summary>
+    [Test]
+    [CancelAfter( 30_000 )]
+    public async Task cancelling_a_waiting_writer_does_not_cancel_the_running_writer_Async( CancellationToken cancel )
+    {
+        var pipe = new Pipe( new PipeOptions( useSynchronizationContext: false ) );
+        var gate = new GatedPipeWriter( pipe.Writer );
+        var writer = new StringLineMessageWriter( gate, Encoding.ASCII ) { MultipleWriters = true };
+
+        // Both writers have a timeout, but far away: none of them must expire here.
+        var first = writer.WriteAsync( "first", cancel, timeout: 20_000 ).AsTask();
+        await gate.FlushEntered.WaitAsync( cancel );
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource( cancel );
+        var second = writer.WriteAsync( "second", cts.Token, timeout: 20_000 ).AsTask();
+        second.IsCompleted.ShouldBeFalse( "The second write waits for the first one." );
+
+        cts.Cancel();
+        await Util.Awaitable( () => second ).ShouldThrowAsync<OperationCanceledException>();
+
+        first.IsCompleted.ShouldBeFalse( "The running writer is still parked in its flush." );
+        gate.Release();
+        (await first).ShouldBeTrue();
+
+        // The lock is still balanced, and the canceled writer wrote nothing.
+        (await writer.WriteAsync( "third", cancel )).ShouldBeTrue();
+        var lineReader = new StringLineMessageReader( pipe.Reader, Encoding.ASCII );
+        (await lineReader.ReadNextAsync( cancel )).ShouldBe( "first" );
+        (await lineReader.ReadNextAsync( cancel )).ShouldBe( "third" );
+    }
+
+    /// <summary>
+    /// A <see cref="ConfigurableStablePipeBehavior"/> that counts the calls to <see cref="OnError(Exception)"/>.
+    /// </summary>
+    sealed class CountingStablePipeBehavior : ConfigurableStablePipeBehavior
+    {
+        int _errorCount;
+
+        public int ErrorCount => _errorCount;
+
+        public override OnErrorAction OnError( Exception exception )
+        {
+            Interlocked.Increment( ref _errorCount );
+            return base.OnError( exception );
+        }
+    }
+
+    /// <summary>
+    /// A timeout while waiting for the lock is not a communication failure: the writer wrote nothing
+    /// and its pipe may be healthy. It throws a <see cref="TimeoutMessageException"/> without calling
+    /// <see cref="IStablePipeBehavior.OnError(Exception)"/>: a behavior that answers Retry would otherwise
+    /// make the wait endless, and Cancel would report a message that was never written as written.
+    /// </summary>
+    [Test]
+    [CancelAfter( 30_000 )]
+    public async Task a_lock_wait_timeout_is_not_reported_to_the_behavior_Async( CancellationToken cancel )
+    {
+        var pipe = new Pipe( new PipeOptions( useSynchronizationContext: false ) );
+        var gate = new GatedPipeWriter( pipe.Writer );
+        var behavior = new CountingStablePipeBehavior { OnErrorAction = OnErrorAction.Retry };
+        var writer = new BehaviorStringWriter( gate, behavior ) { MultipleWriters = true };
+
+        var first = writer.WriteAsync( "first", cancel, timeout: 20_000 ).AsTask();
+        await gate.FlushEntered.WaitAsync( cancel );
+
+        await Util.Awaitable( () => writer.WriteAsync( "second", cancel, timeout: 200 ).AsTask() )
+                  .ShouldThrowAsync<TimeoutMessageException>();
+        behavior.ErrorCount.ShouldBe( 0 );
+
+        gate.Release();
+        (await first).ShouldBeTrue();
+        behavior.ErrorCount.ShouldBe( 0 );
     }
 }
